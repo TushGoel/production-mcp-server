@@ -245,7 +245,7 @@ With every layer on, a call costs about 0.2 ms before the tool runs, small next 
 ```
 production-mcp-server/
 ├── src/
-│   ├── server.py          # MCP server entry point — tool registration + FastMCP wiring
+│   ├── server.py          # MCP server entry point — tool registration + MCPServer wiring
 │   ├── registry.py        # Tool registry — metadata, permissions, risk classification
 │   ├── guardrails.py      # Guardrail layer — layered checks on every invocation
 │   ├── audit.py           # Structured audit trail — append-only, hash-chained
@@ -302,8 +302,10 @@ pytest tests/ -v
 
 1. Write the handler function in `src/tools/`:
 ```python
+PUBLIC_CONFIG = {"region": "us-east-1", "log_level": "INFO"}  # only values safe to show an agent
+
 def read_config(config_key: str) -> str:
-    return os.environ.get(config_key, "not_found")
+    return PUBLIC_CONFIG.get(config_key, "not_found")
 ```
 
 2. Register it with permissions and risk level:
@@ -317,11 +319,11 @@ registry.register(ToolDefinition(
 ))
 ```
 
-3. Expose via FastMCP:
+3. Expose it on the MCP server (`MCPServer`, MCP Python SDK 2.x) through the `_invoke` helper in `server.py`, which sends the refusal reason back to the agent:
 ```python
 @mcp.tool()
 def config(config_key: str) -> str:
-    return guardrails.invoke("read_config", {"config_key": config_key}, ...)
+    return _invoke("read_config", {"config_key": config_key})
 ```
 
 The guardrail and audit layers apply automatically — no changes needed there.

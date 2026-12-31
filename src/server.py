@@ -6,9 +6,15 @@ running MCP server. Agents connect via the MCP protocol and can only
 invoke tools they are explicitly authorized for.
 """
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from .registry import ToolRegistry, ToolDefinition, RiskLevel
-from .guardrails import Guardrails
+from .guardrails import (
+    GuardrailViolationError,
+    Guardrails,
+    PermissionDeniedError,
+    ToolTimeoutError,
+)
 from .audit import AuditTrail
 from .tools.example_tools import (
     read_deployment_status,
@@ -66,40 +72,43 @@ guardrails = Guardrails(registry=registry, audit=audit)
 
 # ── MCP Server ────────────────────────────────────────────────────────────────
 
-mcp = FastMCP("production-mcp-server")
+mcp = MCPServer("production-mcp-server")
+
+
+def _invoke(tool_name: str, arguments: dict, **kwargs):
+    """Run a call through the guardrails; tell the agent why a call was refused.
+
+    MCP SDK 2.x hides the message of unexpected exceptions from the client,
+    so guardrail refusals are re-raised as ToolError, whose message is sent.
+    """
+    try:
+        return guardrails.invoke(
+            tool_name=tool_name,
+            arguments=arguments,
+            caller_id=CALLER_ID,
+            caller_permissions=CALLER_PERMISSIONS,
+            **kwargs,
+        )
+    except (PermissionDeniedError, GuardrailViolationError, ToolTimeoutError) as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool()
 def deployment_status(deployment_id: str) -> dict:
     """Get deployment health and status."""
-    return guardrails.invoke(
-        tool_name="read_deployment_status",
-        arguments={"deployment_id": deployment_id},
-        caller_id=CALLER_ID,
-        caller_permissions=CALLER_PERMISSIONS,
-    )
+    return _invoke("read_deployment_status", {"deployment_id": deployment_id})
 
 
 @mcp.tool()
 def metrics(metric_name: str, window_minutes: int = 60) -> dict:
     """Retrieve metric values for analysis."""
-    return guardrails.invoke(
-        tool_name="query_metrics",
-        arguments={"metric_name": metric_name, "window_minutes": window_minutes},
-        caller_id=CALLER_ID,
-        caller_permissions=CALLER_PERMISSIONS,
-    )
+    return _invoke("query_metrics", {"metric_name": metric_name, "window_minutes": window_minutes})
 
 
 @mcp.tool()
 def database_query(query: str, database: str = "readonly_replica") -> list:
     """Run a read-only database query."""
-    return guardrails.invoke(
-        tool_name="run_database_query",
-        arguments={"query": query, "database": database},
-        caller_id=CALLER_ID,
-        caller_permissions=CALLER_PERMISSIONS,
-    )
+    return _invoke("run_database_query", {"query": query, "database": database})
 
 
 @mcp.tool()
@@ -111,11 +120,9 @@ def rollback_deployment(deployment_id: str, reason: str, confirmed: bool = False
     permission layer regardless of `confirmed`. The endpoint is real and
     reachable via MCP; this example caller just isn't authorized to use it.
     """
-    return guardrails.invoke(
-        tool_name="trigger_rollback",
-        arguments={"deployment_id": deployment_id, "reason": reason},
-        caller_id=CALLER_ID,
-        caller_permissions=CALLER_PERMISSIONS,
+    return _invoke(
+        "trigger_rollback",
+        {"deployment_id": deployment_id, "reason": reason},
         confirmed=confirmed,
     )
 

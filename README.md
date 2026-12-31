@@ -1,9 +1,9 @@
 # production-mcp-server
 
 ![CI](https://github.com/TushGoel/production-mcp-server/actions/workflows/ci.yml/badge.svg)
-![Python](https://img.shields.io/badge/python-3.11%2B-blue)
+![Python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Tests](https://img.shields.io/badge/tests-81%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-93%20passing-brightgreen)
 
 A production-grade MCP (Model Context Protocol) server demonstrating how to safely expose tools to AI agents in enterprise environments.
 
@@ -30,13 +30,17 @@ graph TD
     A[🤖 AI Agent<br/>Claude / Any LLM] -->|MCP Protocol| B
 
     subgraph MCP_Gateway
-        B[Request Received] --> C{Layer 1<br/>Permission Check}
+        B[Request Received] --> T{Token Check<br/>signature · audience · expiry}
+        T -->|Invalid or expired| T1[❌ 401<br/>WWW-Authenticate]
+        T -->|Verified principal| C{Layer 1<br/>Permission Check}
         C -->|Missing permissions| D[❌ Denied<br/>Audit logged]
-        C -->|Permitted| E{Layer 2<br/>Blast-Radius Guard}
+        C -->|Permitted| P{Layer 1b<br/>Cedar Policy<br/>default deny}
+        P -->|No permit, or forbid| P1[❌ Denied<br/>policy id logged]
+        P -->|Permitted| E{Layer 2<br/>Blast-Radius Guard}
         E -->|HIGH risk, no confirmation| F[❌ Blocked<br/>Audit logged]
         E -->|Confirmed or LOW/MED| G{Layer 3<br/>Input Validation}
         G -->|Path traversal / SQL injection| H[❌ Blocked<br/>Audit logged]
-        G -->|Clean inputs| I[✅ Tool Handler Executes]
+        G -->|Clean inputs| I[✅ Layer 4<br/>Handler runs with timeout]
     end
 
     I --> J[(Tool Registry<br/>name · permissions · risk_level)]
@@ -55,11 +59,14 @@ graph TD
 
 | Layer | What It Does | Why It Matters |
 |-------|-------------|----------------|
+| **Token Verification** | Verifies the bearer token: signature (JWKS, RS256/ES256), audience = this server, issuer, 15-minute maximum lifetime | The server decides who the caller is; a token issued for another service is rejected |
 | **Tool Registry** | Stores name, description, required permissions, and risk level for every tool | Single source of truth — no tool runs without being registered |
 | **Permission Enforcement** | Checks caller permissions against tool requirements before execution | Agents can only call tools they are explicitly authorized for |
+| **Cedar Policy** | Optional per-tenant, per-resource rules; default deny, schema-checked at startup, fails closed | A valid scope is not enough: the agent may only touch resources its policy allows |
 | **Blast-Radius Guard** | Requires `confirmed=True` for HIGH risk operations | Agents cannot accidentally trigger destructive operations |
 | **Input Validation** | Blocks path traversal, destructive SQL, and other attack patterns | Defense-in-depth — validates before any handler runs |
-| **Audit Trail** | Immutable append-only log of every invocation | Complete auditability for compliance and debugging |
+| **Execution Timeout** | Bounds how long a permitted handler can run | A hung tool cannot stall the agent loop |
+| **Audit Trail** | Append-only, in-process log of every invocation, permitted or denied | Every call can be traced, including why it was denied |
 
 ## The Problem
 
@@ -80,7 +87,11 @@ Agent (Claude / any LLM)
 ┌─────────────────────────────┐
 │        MCP Server           │
 │  ┌──────────────────────┐   │
-│  │    Guardrail Layer   │   │  ← permission check → blast-radius guard → arg validation
+│  │   Token Verification │   │  ← signature, audience, issuer, expiry → Principal
+│  └──────────┬───────────┘   │
+│             │               │
+│  ┌──────────▼───────────┐   │
+│  │    Guardrail Layer   │   │  ← permission check → Cedar policy → blast-radius guard → arg validation → timeout
 │  └──────────┬───────────┘   │
 │             │               │
 │  ┌──────────▼───────────┐   │
@@ -187,11 +198,20 @@ production-mcp-server/
 │   ├── registry.py        # Tool registry — metadata, permissions, risk classification
 │   ├── guardrails.py      # Guardrail layer — 4-layer enforcement on every invocation
 │   ├── audit.py           # Structured audit trail — append-only event log
+│   ├── authz/
+│   │   ├── tokens.py      # Token verification (JWKS / HS256), scope hierarchy, WWW-Authenticate
+│   │   └── policy.py      # Cedar policy engine — default deny, fail closed
 │   └── tools/
 │       └── example_tools.py  # Example handlers — swap with your real data sources
+├── policies/
+│   ├── agent.cedar           # Example policies: per tenant and resource
+│   └── agent.cedarschema     # Types the policies are validated against
 ├── tests/
 │   ├── test_guardrails.py    # Permission enforcement, blast-radius, input validation
-│   └── test_registry.py      # Tool registration and lookup
+│   ├── test_registry.py      # Tool registration and lookup
+│   ├── test_tokens.py        # Token claims, expiry, audience, issuer
+│   ├── test_jwks.py          # JWKS keys, rotation, algorithm pinning, scope hierarchy
+│   └── test_policy.py        # Cedar decisions and the policy layer
 ├── examples/
 │   └── basic_usage.py        # Standalone usage without the MCP server
 └── pyproject.toml
@@ -281,6 +301,45 @@ Key handling:
 - **Scope hierarchy:** `scope_implies` lets a broader scope satisfy the narrower ones it covers. `Principal.scopes` keeps what the token granted; checks use `Principal.effective_scopes`.
 
 `HTTPError` above stands for whatever your HTTP framework uses to return a status and header.
+
+### Policy: what may this agent touch?
+
+A verified token says who is calling. A Cedar policy decides what that caller may do, per tenant and resource. `policies/agent.cedar` holds the rules and `policies/agent.cedarschema` the types they are checked against.
+
+```cedar
+@id("read-deployments-in-own-tenant")
+permit (principal is Agent, action == Action::"read_deployment_status", resource is Deployment)
+when { principal.scopes.contains("deployments:read") };
+
+@id("never-cross-tenant")
+forbid (principal, action, resource)
+when { principal.tenant != resource.tenant };
+```
+
+```python
+from pathlib import Path
+from src.authz import PolicyEngine, Resource
+
+engine = PolicyEngine(Path("policies/agent.cedar").read_text(), Path("policies/agent.cedarschema").read_text())
+guardrails = Guardrails(registry=registry, audit=audit, policy=engine)
+
+guardrails.invoke(
+    tool_name="read_deployment_status",
+    arguments={"deployment_id": "d-1"},
+    caller_id=principal.subject,
+    caller_permissions=set(principal.effective_scopes),
+    principal=principal,                                  # from TokenVerifier.verify
+    resource=Resource("Deployment", "d-1", tenant="acme"), # owner looked up server-side
+)
+```
+
+Behaviour:
+
+- **Default deny.** A call runs only if a `permit` matches and no `forbid` does. `run_database_query` has no permit in the example policy, so it is refused.
+- **Checked at startup.** Policies are validated against the schema when the engine is built; a typo such as `resource.tenat` raises instead of silently never matching.
+- **Fail closed.** Cedar skips a policy that errors while evaluating, which would let a broken `forbid` stop protecting anything. The engine denies any request whose evaluation produced an error.
+- **Audited.** A denied call is recorded with the `@id` of the policy that denied it.
+- **The resource's tenant comes from the server**, never from the agent's arguments. The policy is only as good as that lookup.
 
 ## Design Decisions & Trade-offs
 

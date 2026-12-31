@@ -1,0 +1,11 @@
+// Entity and action types for agent tool calls. Policies are validated against
+// this schema at startup.
+entity Agent = { tenant: String, scopes: Set<String> };
+entity Deployment = { tenant: String };
+entity Metric = { tenant: String };
+entity Database = { tenant: String };
+
+action "read_deployment_status", "trigger_rollback"
+  appliesTo { principal: Agent, resource: Deployment };
+action "query_metrics" appliesTo { principal: Agent, resource: Metric };
+action "run_database_query" appliesTo { principal: Agent, resource: Database };

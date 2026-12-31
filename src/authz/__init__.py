@@ -1,5 +1,6 @@
 """Authorization layer: verified tokens, policy decisions, out-of-band approvals."""
 
+from .policy import PolicyDecision, PolicyEngine, Resource
 from .tokens import (
     MAX_TTL_SECONDS,
     JwksKeySource,
@@ -14,7 +15,10 @@ from .tokens import (
 __all__ = [
     "MAX_TTL_SECONDS",
     "JwksKeySource",
+    "PolicyDecision",
+    "PolicyEngine",
     "Principal",
+    "Resource",
     "TokenError",
     "TokenIssuer",
     "TokenVerifier",

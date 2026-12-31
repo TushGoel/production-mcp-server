@@ -8,6 +8,8 @@ import time
 from typing import Any, Optional
 from .registry import ToolRegistry, RiskLevel
 from .audit import AuditTrail, AuditEvent
+from .authz.policy import PolicyEngine, Resource
+from .authz.tokens import Principal
 
 
 class PermissionDeniedError(Exception):
@@ -27,6 +29,8 @@ class Guardrails:
     Enforces four layers of protection on every tool invocation:
 
     1. Permission check — caller must hold all permissions the tool requires.
+       With a PolicyEngine, a Cedar policy must also allow this principal to
+       call this tool on this resource (default deny).
     2. Blast-radius guard — HIGH risk tools require explicit confirmation flag.
     3. Argument validation — tool-specific pre-conditions (e.g. no path traversal).
     4. Execution timeout — tool handler must complete within timeout_seconds.
@@ -43,10 +47,12 @@ class Guardrails:
         registry: ToolRegistry,
         audit: AuditTrail,
         default_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        policy: Optional[PolicyEngine] = None,
     ) -> None:
         self._registry = registry
         self._audit = audit
         self._default_timeout = default_timeout_seconds
+        self._policy = policy
 
     def invoke(
         self,
@@ -56,6 +62,8 @@ class Guardrails:
         caller_permissions: set[str],
         confirmed: bool = False,
         timeout_seconds: Optional[float] = None,
+        principal: Optional[Principal] = None,
+        resource: Optional[Resource] = None,
     ) -> Any:
         start = time.monotonic()
         event = AuditEvent(
@@ -75,6 +83,24 @@ class Guardrails:
                 raise PermissionDeniedError(
                     f"Caller '{caller_id}' lacks permissions {missing} for tool '{tool_name}'"
                 )
+
+            # Layer 1b: Cedar policy (only when an engine is configured).
+            # Without a principal and resource there is nothing to evaluate: deny.
+            if self._policy is not None:
+                if principal is None or resource is None:
+                    event.permitted = False
+                    event.error = "Policy check needs a verified principal and a resource"
+                    raise PermissionDeniedError(event.error)
+                decision = self._policy.decide(principal, tool_name, resource)
+                if not decision.allowed:
+                    event.permitted = False
+                    event.error = (
+                        f"Denied by policy: {list(decision.policies) or 'no permit matched'}"
+                        + (f"; errors: {list(decision.errors)}" if decision.errors else "")
+                    )
+                    raise PermissionDeniedError(
+                        f"Policy denies '{tool_name}' on {resource.type}::{resource.id}"
+                    )
 
             # Layer 2: blast-radius guard for HIGH risk tools
             # (ToolDefinition.__post_init__ forces requires_confirmation=True

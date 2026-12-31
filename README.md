@@ -3,7 +3,7 @@
 ![CI](https://github.com/TushGoel/production-mcp-server/actions/workflows/ci.yml/badge.svg)
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Tests](https://img.shields.io/badge/tests-54%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-81%20passing-brightgreen)
 
 A production-grade MCP (Model Context Protocol) server demonstrating how to safely expose tools to AI agents in enterprise environments.
 
@@ -249,15 +249,38 @@ The guardrail and audit layers apply automatically — no changes needed there.
 
 ### Integrating Your Auth Layer
 
-Replace the static `CALLER_ID` / `CALLER_PERMISSIONS` in `server.py` with your real identity provider:
+Replace the static `CALLER_ID` / `CALLER_PERMISSIONS` in `server.py` with verified tokens from `src/authz`. The checks follow the MCP authorization spec (2026-07-28): the token must name this server as its audience, invalid or expired tokens get a 401, and missing scopes get a 403 that lists every scope the operation needs.
 
 ```python
-# Example: derive permissions from an OAuth token in the MCP session context
-def get_caller_context(session) -> tuple[str, set[str]]:
-    token = session.headers.get("Authorization")
-    claims = verify_jwt(token)
-    return claims["sub"], set(claims["permissions"])
+from src.authz import JwksKeySource, TokenError, TokenVerifier, https_jwks_fetcher, www_authenticate
+
+PRM = "https://mcp.example.com/.well-known/oauth-protected-resource"
+
+verifier = TokenVerifier(
+    JwksKeySource(https_jwks_fetcher("https://auth.example.com/.well-known/jwks.json")),
+    issuer="https://auth.example.com",
+    audience="https://mcp.example.com",          # this server's canonical URI
+    known_scopes={"deployments:read", "deployments:write"},
+    scope_implies={"deployments:write": ["deployments:read"]},
+)
+
+def authorize(bearer_token: str, needed: set[str]):
+    try:
+        principal = verifier.verify(bearer_token)
+        principal.require_scopes(needed)
+        return principal
+    except TokenError as err:
+        # Send err.http_status with this header value.
+        raise HTTPError(err.http_status, www_authenticate(PRM, err))
 ```
+
+Key handling:
+
+- **JWKS (RS256/ES256):** the key is chosen by the token's `kid`, and the token's `alg` must match that key, so a token cannot switch to a weaker algorithm. An unknown `kid` triggers one refresh to pick up a rotated key, at most once per `min_refresh_seconds` (default 300). If the refresh fails, the previous keys stay in use and the unknown key is rejected.
+- **HS256 with a local key:** for the demo and tests only.
+- **Scope hierarchy:** `scope_implies` lets a broader scope satisfy the narrower ones it covers. `Principal.scopes` keeps what the token granted; checks use `Principal.effective_scopes`.
+
+`HTTPError` above stands for whatever your HTTP framework uses to return a status and header.
 
 ## Design Decisions & Trade-offs
 

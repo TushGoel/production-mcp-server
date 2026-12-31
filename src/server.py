@@ -1,5 +1,5 @@
 """
-Production MCP Server entry point.
+MCP server entry point.
 
 Wires together the tool registry, guardrails, and audit trail into a
 running MCP server. Agents connect via the MCP protocol and can only
@@ -58,7 +58,7 @@ registry.register(ToolDefinition(
 
 # ── Example caller identity (replace with your auth layer) ───────────────────
 # In production: derive from the MCP session context, OAuth token, or workload identity.
-CALLER_ID = "oncall-agent-v1"
+CALLER_ID = "support-agent-v1"
 CALLER_PERMISSIONS = {"deployments:read", "metrics:read", "database:read"}
 # Note: deployments:write intentionally excluded — agent cannot trigger rollback
 
@@ -107,7 +107,7 @@ def rollback_deployment(deployment_id: str, reason: str, confirmed: bool = False
     """Initiate a deployment rollback. HIGH risk — requires confirmed=True.
 
     Note: CALLER_PERMISSIONS above intentionally excludes deployments:write
-    and deployments:rollback, so this oncall-agent identity is denied at the
+    and deployments:rollback, so this support-agent identity is denied at the
     permission layer regardless of `confirmed`. The endpoint is real and
     reachable via MCP; this example caller just isn't authorized to use it.
     """

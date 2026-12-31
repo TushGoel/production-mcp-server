@@ -8,12 +8,14 @@ When AI agents gain tool access, the primary threats are:
 
 | Threat | Example | Mitigation |
 |--------|---------|-----------|
+| **Stolen or misdirected token** | A token issued for another service is replayed here | Token verification (when wired in): signature, issuer, audience = this server, 15-minute maximum lifetime |
 | **Privilege escalation** | Agent calls a tool it isn't authorized for | Permission enforcement layer — every call checked before execution |
+| **Cross-tenant access** | Agent with a valid scope reads another tenant's resource | Cedar policy (when configured): default deny, `never-cross-tenant` forbid, fails closed on evaluation errors |
 | **Blast-radius explosion** | Agent triggers a rollback affecting 50 services instead of 1 | HIGH risk tools require `confirmed=True` — cannot be called accidentally |
 | **Prompt injection via tools** | Malicious data in a tool response tricks the agent | Tool results truncated to 500 chars before logging; output validation against injected content is not yet implemented |
-| **Path traversal** | Agent passes `../../etc/passwd` to a file-reading tool | Input validation layer blocks traversal patterns before handler runs |
-| **SQL injection** | Agent constructs a destructive query | Destructive SQL pattern detection (`DROP TABLE`, `DELETE FROM`, `TRUNCATE`) |
-| **Replay attacks** | Old audit events used to reconstruct agent behavior | Timestamps and immutable append-only audit trail |
+| **Path traversal** | Agent passes `../../etc/passwd` to a file-reading tool | Argument check blocks `..` in an argument named `path` |
+| **Destructive SQL** | Agent constructs a destructive query | Keyword denylist (`drop table`, `delete from`, `truncate`) in an argument named `query`. Not SQL-injection protection: use a read-only database role |
+| **Audit tampering** | A caller clears or edits the record of what it did | Append-only trail with no delete method; `get_events()` returns a copy. In-process only: ship events to write-once storage for durable evidence |
 | **Credential exposure** | Agent inadvertently logs secrets | Audit trail logs full tool arguments, untruncated — callers must never pass credentials as tool arguments |
 
 ## Design Principles Applied
@@ -22,34 +24,35 @@ When AI agents gain tool access, the primary threats are:
 Every agent identity holds only the permissions required for its specific workflow. Read-only agents cannot hold write permissions. The registry makes this explicit and auditable.
 
 ```python
-# Oncall triage agent — read-only
+# Read-only support agent
 CALLER_PERMISSIONS = {"deployments:read", "metrics:read", "database:read"}
 # deployments:write intentionally absent — agent cannot trigger rollbacks
 ```
 
 ### Defense in Depth
-Four independent layers between an agent request and tool execution:
-1. Permission check (authorization)
+Independent layers between an agent request and tool execution:
+0. Token verification (library; the caller wires it in)
+1. Permission check (authorization), then Cedar policy if configured
 2. Blast-radius guard (risk classification — enforced automatically for HIGH risk tools, not opt-in)
-3. Input validation (injection prevention)
+3. Argument checks (`..` in paths, destructive-SQL keywords)
 4. Execution timeout (bounds how long a handler can run)
 
 Any single layer failing does not bypass the others.
 
-### Immutable Audit Trail
-Every tool call — permitted or denied — is recorded with: caller identity, arguments, result, timestamp, duration. Audit records are append-only and cannot be modified after creation. In production, emit to your SIEM.
+### Append-only Audit Trail
+Every tool call — permitted, denied or timed out — is recorded with: caller identity, arguments, result or error, timestamp, duration. The trail has no delete method and `get_events()` returns a copy. It is in-process and lost on restart; in production, emit events to your SIEM or write-once storage.
 
 ### Fail Closed
-When in doubt, deny. Unknown tool → KeyError. Missing permission → PermissionDeniedError. Invalid input → GuardrailViolationError. The agent never silently degrades to a lower-security path.
+When in doubt, deny. Unknown tool → KeyError. Missing permission or policy denial → PermissionDeniedError. Cedar evaluation error → denied. Invalid input → GuardrailViolationError. The agent never silently degrades to a lower-security path.
 
 ### Workload Identity
 Caller identity is passed explicitly on every invocation — not inferred from environment. In production, derive from your OAuth token, service account, or SPIFFE/SPIRE workload identity.
 
 ## Compliance Considerations
 
-This pattern supports compliance requirements in environments governed by:
+These patterns map to controls that the following frameworks ask for (this repo alone does not make a system compliant):
 
-- **SOC 2 Type II** — complete audit trail of every privileged action
+- **SOC 2 Type II** — an audit trail of privileged actions (durable storage needed)
 - **ISO 27001** — access control, least privilege, audit logging
 - **GDPR / CCPA** — tool results are truncated to 500 chars before logging; arguments are logged in full, so PII/credentials must never be passed as tool arguments
 - **NIST AI RMF** — risk classification per tool (LOW/MEDIUM/HIGH), mandatory confirmation gate for HIGH-risk actions (see README's Human-in-the-loop section for what `confirmed=True` does and does not guarantee)

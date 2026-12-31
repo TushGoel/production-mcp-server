@@ -1,4 +1,4 @@
-"""Authorization layer: verified tokens, policy decisions, out-of-band approvals."""
+"""Authorization layer: verified tokens and Cedar policy decisions."""
 
 from .policy import PolicyDecision, PolicyEngine, Resource
 from .tokens import (

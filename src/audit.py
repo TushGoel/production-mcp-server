@@ -29,11 +29,13 @@ class AuditEvent:
 
 class AuditTrail:
     """
-    Immutable, append-only audit log for all tool invocations.
+    Append-only, in-process audit log for all tool invocations.
 
     Every call — permitted or denied — is recorded with caller identity,
-    arguments, result, and timing. In production, emit to your SIEM or
-    log aggregation pipeline.
+    arguments, result, and timing. There is no delete method, and
+    ``get_events`` returns a new list, so callers cannot clear the trail.
+    The log lives in memory and is lost on restart; for durable evidence,
+    ship events to write-once storage.
     """
 
     def __init__(self) -> None:
@@ -50,7 +52,7 @@ class AuditTrail:
         caller_id: Optional[str] = None,
         permitted_only: bool = False,
     ) -> list[AuditEvent]:
-        events = self._events
+        events = list(self._events)
         if tool_name:
             events = [e for e in events if e.tool_name == tool_name]
         if caller_id:

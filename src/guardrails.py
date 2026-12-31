@@ -122,7 +122,10 @@ class Guardrails:
             event.result = str(result)[:500]  # truncate for log safety
             return result
 
-        except (PermissionDeniedError, GuardrailViolationError, ToolTimeoutError):
+        except (PermissionDeniedError, GuardrailViolationError):
+            raise
+        except ToolTimeoutError as exc:
+            event.error = str(exc)
             raise
         except KeyError:
             event.permitted = False

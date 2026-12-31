@@ -3,13 +3,11 @@
 ![CI](https://github.com/TushGoel/production-mcp-server/actions/workflows/ci.yml/badge.svg)
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Tests](https://img.shields.io/badge/tests-93%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-95%20passing-brightgreen)
 
-A production-grade MCP (Model Context Protocol) server demonstrating how to safely expose tools to AI agents in enterprise environments.
+An MCP (Model Context Protocol) server that puts permission checks, optional token verification and Cedar policies, a confirmation gate for high-risk tools, argument checks, timeouts and an audit log in front of every tool call.
 
-Built for AI agents operating on shared, multi-tenant infrastructure. There, an ungoverned agent making a wrong tool call isn't a dev environment incident — it's a customer-facing outage.
-
-Most MCP examples show how to *connect* tools to agents. This repo shows how to do it *safely at scale* — with permission enforcement, behavioral guardrails, blast-radius controls, and structured audit trails on every invocation.
+Most MCP examples show how to *connect* tools to agents. This repo shows the controls around each call: who the caller is, what it may touch, what needs confirmation, and what was recorded.
 
 ---
 
@@ -19,7 +17,7 @@ Most MCP examples show how to *connect* tools to agents. This repo shows how to 
 |---|---|
 | **Problem** | AI agents need tool access to be useful — but unconstrained tool access causes production incidents. Teams either lock agents down (useless) or give full access (dangerous). |
 | **Solution** | A governed MCP gateway layer that sits between every agent and every tool: permission-checked, blast-radius controlled, and fully audited on every call. |
-| **Impact** | Agents operate safely in production with enterprise-grade authorization. Security teams can audit every action. Developers ship agent features without fear of side effects. |
+| **Impact** | Every call passes the same checks and is recorded, including denials and their reason. |
 
 ---
 
@@ -30,28 +28,34 @@ graph TD
     A[🤖 AI Agent<br/>Claude / Any LLM] -->|MCP Protocol| B
 
     subgraph MCP_Gateway
-        B[Request Received] --> T{Token Check<br/>signature · audience · expiry}
+        B[Request Received] --> T{Token Check<br/>src/authz · caller wires it in}
         T -->|Invalid or expired| T1[❌ 401<br/>WWW-Authenticate]
-        T -->|Verified principal| C{Layer 1<br/>Permission Check}
+        T -->|Unknown scope| T2[❌ 403<br/>insufficient_scope]
+        T -->|Verified principal| R{Tool Registry lookup<br/>name · permissions · risk_level}
+        R -->|Unknown tool| R1[❌ Denied<br/>Audit logged]
+        R -->|Registered| C{Layer 1<br/>Permission Check}
         C -->|Missing permissions| D[❌ Denied<br/>Audit logged]
-        C -->|Permitted| P{Layer 1b<br/>Cedar Policy<br/>default deny}
-        P -->|No permit, or forbid| P1[❌ Denied<br/>policy id logged]
+        C -->|Permitted| P{Layer 1b · optional<br/>Cedar Policy<br/>default deny}
+        P -->|No permit, forbid, or<br/>no principal/resource| P1[❌ Denied<br/>reason logged]
         P -->|Permitted| E{Layer 2<br/>Blast-Radius Guard}
         E -->|HIGH risk, no confirmation| F[❌ Blocked<br/>Audit logged]
-        E -->|Confirmed or LOW/MED| G{Layer 3<br/>Input Validation}
-        G -->|Path traversal / SQL injection| H[❌ Blocked<br/>Audit logged]
-        G -->|Clean inputs| I[✅ Layer 4<br/>Handler runs with timeout]
+        E -->|Confirmed or LOW/MED| G{Layer 3<br/>Argument Checks}
+        G -->|.. in path, or destructive-SQL keyword| H[❌ Blocked<br/>Audit logged]
+        G -->|Passed| I{Layer 4<br/>Handler runs with timeout}
+        I -->|Too slow| I1[❌ ToolTimeoutError<br/>Audit logged]
     end
 
-    I --> J[(Tool Registry<br/>name · permissions · risk_level)]
-    I --> K[📋 Audit Trail<br/>every call · permitted or denied]
+    I -->|Result| K[📋 Audit Trail<br/>every call · permitted or denied]
 
     subgraph Tools_Layer
+        I --> L0[📦 Deployment Status]
         I --> L[📊 Read Metrics]
         I --> M[🔍 Query Database]
         I --> N[🚀 Trigger Rollback<br/>HIGH RISK — requires confirmed=True]
     end
 ```
+
+`server.py` runs with a static example identity and no policy engine. Token verification and Cedar are library pieces in `src/authz`; see [Integrating Your Auth Layer](#integrating-your-auth-layer) to wire them in.
 
 ---
 
@@ -59,12 +63,12 @@ graph TD
 
 | Layer | What It Does | Why It Matters |
 |-------|-------------|----------------|
-| **Token Verification** | Verifies the bearer token: signature (JWKS, RS256/ES256), audience = this server, issuer, 15-minute maximum lifetime | The server decides who the caller is; a token issued for another service is rejected |
+| **Token Verification** (library, caller wires it in) | Verifies the bearer token: signature (JWKS, RS256/ES256), audience = this server, issuer, 15-minute maximum lifetime | The server decides who the caller is; a token issued for another service is rejected |
 | **Tool Registry** | Stores name, description, required permissions, and risk level for every tool | Single source of truth — no tool runs without being registered |
 | **Permission Enforcement** | Checks caller permissions against tool requirements before execution | Agents can only call tools they are explicitly authorized for |
-| **Cedar Policy** | Optional per-tenant, per-resource rules; default deny, schema-checked at startup, fails closed | A valid scope is not enough: the agent may only touch resources its policy allows |
+| **Cedar Policy** (optional: `Guardrails(policy=engine)`) | Per-tenant, per-resource rules; default deny, schema-checked at startup, fails closed | A valid scope is not enough: the agent may only touch resources its policy allows |
 | **Blast-Radius Guard** | Requires `confirmed=True` for HIGH risk operations | Agents cannot accidentally trigger destructive operations |
-| **Input Validation** | Blocks path traversal, destructive SQL, and other attack patterns | Defense-in-depth — validates before any handler runs |
+| **Argument Checks** | Blocks `..` in a `path` argument and the keywords `drop table`, `delete from`, `truncate` in a `query` argument | A denylist example, not SQL-injection protection; use a read-only database role for real enforcement |
 | **Execution Timeout** | Bounds how long a permitted handler can run | A hung tool cannot stall the agent loop |
 | **Audit Trail** | Append-only, in-process log of every invocation, permitted or denied | Every call can be traced, including why it was denied |
 
@@ -154,19 +158,21 @@ guardrails.invoke("trigger_rollback", {...}, confirmed=False)
 guardrails.invoke("trigger_rollback", {...}, confirmed=True)
 ```
 
-### 4. Input Validation
+### 4. Argument Checks
 
-Argument-level checks run before any tool handler:
+Two simple checks run before any tool handler (tool names below are illustrative; the tool must be registered):
 
 ```python
-# Path traversal — blocked automatically
+# ".." in an argument named path — blocked
 guardrails.invoke("read_file", {"path": "../../etc/passwd"}, ...)
 # → GuardrailViolationError: Path traversal detected
 
-# Destructive SQL — blocked automatically
-guardrails.invoke("query", {"query": "DROP TABLE users"}, ...)
+# "drop table", "delete from" or "truncate" in an argument named query — blocked
+guardrails.invoke("run_database_query", {"query": "DROP TABLE users"}, ...)
 # → GuardrailViolationError: Destructive SQL pattern detected
 ```
+
+This is a keyword denylist, not SQL-injection protection: `UPDATE …` or `DROP  TABLE` (two spaces) pass. For real enforcement, give the tool a read-only database role.
 
 ### 5. Structured Audit Trail
 
@@ -178,7 +184,7 @@ events = audit.get_events()
 print(events[0].to_json())
 # {
 #   "tool_name": "read_deployment_status",
-#   "caller_id": "oncall-agent-v1",
+#   "caller_id": "support-agent-v1",
 #   "arguments": {"deployment_id": "d-abc"},
 #   "result": "{'status': 'healthy', ...}",
 #   "permitted": true,
@@ -211,9 +217,13 @@ production-mcp-server/
 │   ├── test_registry.py      # Tool registration and lookup
 │   ├── test_tokens.py        # Token claims, expiry, audience, issuer
 │   ├── test_jwks.py          # JWKS keys, rotation, algorithm pinning, scope hierarchy
-│   └── test_policy.py        # Cedar decisions and the policy layer
+│   ├── test_policy.py        # Cedar decisions and the policy layer
+│   └── test_audit.py         # Audit copies and timeout records
 ├── examples/
 │   └── basic_usage.py        # Standalone usage without the MCP server
+├── .github/workflows/        # CI (tests) and CodeQL
+├── SECURITY.md               # Threat model and design principles
+├── LICENSE
 └── pyproject.toml
 ```
 
@@ -338,24 +348,26 @@ Behaviour:
 - **Default deny.** A call runs only if a `permit` matches and no `forbid` does. `run_database_query` has no permit in the example policy, so it is refused.
 - **Checked at startup.** Policies are validated against the schema when the engine is built; a typo such as `resource.tenat` raises instead of silently never matching.
 - **Fail closed.** Cedar skips a policy that errors while evaluating, which would let a broken `forbid` stop protecting anything. The engine denies any request whose evaluation produced an error.
-- **Audited.** A denied call is recorded with the `@id` of the policy that denied it.
+- **Audited.** A denied call is recorded with the `@id` of the `forbid` policy that denied it, or `no permit matched`.
 - **The resource's tenant comes from the server**, never from the agent's arguments. The policy is only as good as that lookup.
 
 ## Design Decisions & Trade-offs
 
-### 1. Why 4 layers — and why in this specific order
+### 1. Why these layers — and why in this order
 
-The guardrail layers run in this exact sequence: **permission check → blast-radius guard → argument validation → execution timeout**. The order is not arbitrary.
+The guardrail layers run in this sequence: **permission check → Cedar policy (if configured) → blast-radius guard → argument checks → execution timeout**. The rule behind the order: decide whether the caller is allowed before touching its untrusted input.
 
-**Permission check first:** This is an O(1) set intersection. If the caller doesn't hold the required permission, reject immediately — before processing the arguments at all. Cheap, definitive, no wasted work.
+**Permission check first:** a set difference between the tool's required permissions and the caller's. If anything is missing, reject before looking at the arguments.
+
+**Cedar policy next (if configured):** decides whether this principal may call this tool on this resource, per tenant. Default deny; any evaluation error denies.
 
 **Blast-radius guard second:** If the operation is HIGH risk and unconfirmed, reject before any argument parsing. `ToolDefinition.__post_init__` forces `requires_confirmation=True` whenever `risk_level` is HIGH, so this isn't a flag a caller can forget to set — it's enforced at construction time.
 
-**Argument validation third:** Pattern matching and input parsing are the most expensive of the pre-execution checks. They only run on requests that have already passed the authorization checks. Running them first would process potentially adversarial input before deciding whether the caller is even permitted.
+**Argument checks third:** they only run on requests that have already passed the authorization checks. Running them first would process potentially adversarial input before deciding whether the caller is even permitted.
 
 **Execution timeout last:** Once a call is authorized and validated, it still needs a bound on how long it can run — a hung handler shouldn't hang the caller indefinitely. This layer wraps the actual handler invocation; the timeout thread is not killed on expiry (Python has no safe way to do that), so a handler that ignores the timeout keeps running in the background — the caller gets its error back, the process doesn't leak indefinitely for tools that respect cancellation.
 
-**Inverting this order** (validate args first, check permissions last) means you're parsing `../../etc/passwd` before you've determined whether the caller can even call the tool. Defense-in-depth requires that the cheapest, most definitive checks run first.
+**Inverting this order** (validate args first, check permissions last) means you're parsing `../../etc/passwd` before you've determined whether the caller can even call the tool. Authorization decisions come first; inspecting untrusted input comes after.
 
 ---
 
@@ -377,9 +389,9 @@ Rate limiting is intentionally not implemented in this layer. The correct placem
 |-----------|---------------------|
 | Single agent, one MCP server | In the LLM gateway (upstream) — limit by model tokens/min |
 | Multiple agents, shared MCP server | In the MCP server — limit by caller_id |
-| Multi-tenant | At the API gateway (downstream of MCP) — limit by tenant |
+| Multi-tenant | At the API gateway in front of the MCP server — limit by tenant |
 
-For a shared MCP server with multiple agents, the pattern is a token bucket per `caller_id`:
+For a shared MCP server with multiple agents, one pattern is a sliding-window counter per `caller_id`:
 
 ```python
 from collections import defaultdict
@@ -402,17 +414,17 @@ class RateLimiter:
         return True
 ```
 
-**Why token bucket over fixed window:** Fixed windows allow 2× the configured rate at window boundaries (burst at end of one window + burst at start of next). Token bucket smooths this out. For agentic systems where tool calls can cascade, burst control matters more than for human-driven APIs.
+**Why a sliding window over a fixed window:** fixed windows allow 2× the configured rate at window boundaries (a burst at the end of one window plus a burst at the start of the next). A sliding window counts the last 60 seconds from now, so that double burst cannot happen. For agentic systems where tool calls can cascade, burst control matters more than for human-driven APIs.
 
 ---
 
 ### 4. Why the audit log is append-only
 
-Every invocation — permitted or denied — is written to an append-only log. There is no `delete_event()` or `clear()` method.
+Every invocation — permitted or denied, including timeouts — is written to an append-only log. There is no delete method, and `get_events()` returns a new list, so callers cannot clear the trail.
 
-**Why:** Audit trails are for incident post-mortems and compliance reviews. A log that can be modified or cleared is not an audit trail — it's a suggestion. SOC 2 Type II and ISO 27001 both require immutable audit evidence for privileged operations.
+**Why:** audit trails are for incident reviews. A log that callers can edit or clear is not evidence.
 
-In production, back this with an append-only storage target: CloudWatch Logs (no delete API), S3 with Object Lock, or an immutable database table.
+**Limits:** the log is in-process and lost on restart, and the event objects themselves are plain Python objects. For durable evidence, ship events to write-once storage (for example S3 Object Lock in compliance mode).
 
 ---
 
@@ -429,7 +441,7 @@ The guardrail, audit, and registry layers here are application-level logic on to
 
 ### 6. Human-in-the-loop is a design constraint, not a feature flag
 
-The most important principle in this system: **the agent never takes an irreversible action without an explicit confirmation gate.** This is not implemented as a prompt instruction ("please ask before deleting"). It's enforced at the infrastructure layer — the MCP gateway will not execute a HIGH-risk, irreversible operation without `confirmed=True`. This reference implementation gates on that flag; wiring `confirmed` to an actual human-approval step (a separate identity/session check, not just a caller-supplied boolean) is the integration work a production deployment still needs to do.
+The most important principle in this system: **the agent never takes an irreversible action without an explicit confirmation gate.** This is not implemented as a prompt instruction ("please ask before deleting"). It's enforced in the server's guardrail layer — the MCP gateway will not execute a HIGH-risk, irreversible operation without `confirmed=True`. This reference implementation gates on that flag; wiring `confirmed` to an actual human-approval step (a separate identity/session check, not just a caller-supplied boolean) is the integration work a production deployment still needs to do.
 
 Why this matters: LLMs can be confidently wrong. A well-designed agentic system doesn't trust the model's judgment on irreversible actions — it requires an explicit confirmation gate before proceeding. The blast-radius guard is the infrastructure enforcement of this principle; whether that gate is actually backed by a human, and not just another automated caller passing `confirmed=True`, is the integration work noted above.
 
@@ -453,7 +465,7 @@ MIT
 
 ## Part of the Agentic Infrastructure Stack
 
-This repo is one piece of a production AI agent infrastructure portfolio:
+This repo is one piece of a set of AI agent infrastructure repos:
 
 | Repo | What It Is |
 |------|-----------|

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "production-mcp-server"
 version = "0.1.0"
-description = "Production MCP server with governed tool access, permission enforcement, and audit trails"
+description = "MCP server with governed tool access, permission enforcement, and audit trails"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }

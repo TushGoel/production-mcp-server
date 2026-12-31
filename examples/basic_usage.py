@@ -39,7 +39,7 @@ def main():
     result = guardrails.invoke(
         "deployment_status",
         {"deployment_id": "deploy-abc123"},
-        caller_id="oncall-agent",
+        caller_id="support-agent",
         caller_permissions={"deployments:read", "metrics:read"},
     )
     print(f"Deployment status: {result}")
@@ -47,7 +47,7 @@ def main():
     result = guardrails.invoke(
         "metrics",
         {"metric_name": "error_rate", "window_minutes": 30},
-        caller_id="oncall-agent",
+        caller_id="support-agent",
         caller_permissions={"deployments:read", "metrics:read"},
     )
     print(f"Metrics: {result}")

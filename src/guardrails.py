@@ -3,6 +3,7 @@ Guardrail layer — permission enforcement, pre-action validation,
 blast-radius controls, and execution timeout before any tool runs.
 """
 
+import copy
 import threading
 import time
 from typing import Any, Optional
@@ -75,7 +76,7 @@ class Guardrails:
         event = AuditEvent(
             tool_name=tool_name,
             caller_id=caller_id,
-            arguments=arguments,
+            arguments=copy.deepcopy(arguments),  # later changes by the caller must not alter the record
         )
 
         try:

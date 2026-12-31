@@ -5,7 +5,7 @@
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Tests](https://img.shields.io/badge/tests-106%20passing-brightgreen)
 
-An MCP (Model Context Protocol) server that puts permission checks, optional token verification and Cedar policies, a confirmation gate for high-risk tools, argument checks, timeouts and an audit log in front of every tool call.
+An MCP (Model Context Protocol) server that puts permission checks, optional token verification and Cedar policies, a confirmation gate for high-risk tools, argument checks, timeouts and a hash-chained audit log in front of every tool call.
 
 Most MCP examples show how to *connect* tools to agents. This repo shows the controls around each call: who the caller is, what it may touch, what needs confirmation, and what was recorded.
 
@@ -30,6 +30,7 @@ Blocked: Caller 'restricted-agent' lacks permissions {'metrics:read'} for tool '
 === Audit trail ===
 Total events: 3
 Denied requests: 1
+Hash chain intact: True
   ✓ [support-agent] deployment_status (0.8ms)
   ✓ [support-agent] metrics (0.1ms)
   ✗ [restricted-agent] metrics (0.0ms)
@@ -84,7 +85,7 @@ graph TD
 | **Blast-Radius Guard** | HIGH risk tools need a single-use approval for this exact call (with `Guardrails(approvals=store)`), or `confirmed=True` without a store | An agent cannot approve its own destructive call, and one approval cannot be reused for a different one |
 | **Argument Checks** | Blocks `..` in a `path` argument and the keywords `drop table`, `delete from`, `truncate` in a `query` argument | A denylist example, not SQL-injection protection; use a read-only database role for real enforcement |
 | **Execution Timeout** | Bounds how long a permitted handler can run | A hung tool cannot stall the agent loop |
-| **Audit Trail** | Append-only, in-process log of every invocation, permitted or denied | Every call can be traced, including why it was denied |
+| **Audit Trail** | Append-only, hash-chained, in-process log of every invocation, permitted or denied | Every call can be traced, including why it was denied; `verify()` shows whether any record was edited, removed or reordered |
 
 ## Architecture
 
@@ -212,10 +213,14 @@ print(events[0].to_json())
 #   "timestamp": "2026-08-26T14:30:00+00:00",
 #   "duration_ms": 12.4,
 #   "approval_id": null,
-#   "approved_by": null
+#   "approved_by": null,
+#   "prev_hash": "0000…0000",
+#   "hash": "9f2c…41ab"
 # }
 
 print(f"Denied requests: {audit.denied_count()}")
+print(audit.verify())  # None when the chain is intact, else the index of the first bad event
+checkpoint = audit.head  # store outside the process to detect events cut off the end
 ```
 
 ## Project Structure
@@ -226,7 +231,7 @@ production-mcp-server/
 │   ├── server.py          # MCP server entry point — tool registration + FastMCP wiring
 │   ├── registry.py        # Tool registry — metadata, permissions, risk classification
 │   ├── guardrails.py      # Guardrail layer — layered checks on every invocation
-│   ├── audit.py           # Structured audit trail — append-only event log
+│   ├── audit.py           # Structured audit trail — append-only, hash-chained
 │   ├── authz/
 │   │   ├── tokens.py      # Token verification (JWKS / HS256), scope hierarchy, WWW-Authenticate
 │   │   ├── policy.py      # Cedar policy engine — default deny, fail closed
@@ -242,7 +247,7 @@ production-mcp-server/
 │   ├── test_tokens.py        # Token claims, expiry, audience, issuer
 │   ├── test_jwks.py          # JWKS keys, rotation, algorithm pinning, scope hierarchy
 │   ├── test_policy.py        # Cedar decisions and the policy layer
-│   ├── test_audit.py         # Audit copies and timeout records
+│   ├── test_audit.py         # Audit copies, timeout records, hash chain
 │   └── test_approvals.py     # Approvals: exact call, single use, expiry, no self-approval
 ├── examples/
 │   └── basic_usage.py        # Standalone usage without the MCP server
@@ -443,13 +448,15 @@ class RateLimiter:
 
 ---
 
-### 4. Why the audit log is append-only
+### 4. Why the audit log is append-only and hash-chained
 
 Every invocation — permitted or denied, including timeouts — is written to an append-only log. There is no delete method, and `get_events()` returns a new list, so callers cannot clear the trail.
 
-**Why:** audit trails are for incident reviews. A log that callers can edit or clear is not evidence.
+Each event also stores `prev_hash`, the hash of the event before it, and `hash`, a SHA-256 over all of its own fields including `prev_hash`. `verify()` walks the chain and returns the index of the first event that no longer matches, so an edited, removed or reordered record shows up. Rewriting every event after an edit produces a valid-looking chain with a different `head`, which is why `head` should be stored somewhere the process cannot write.
 
-**Limits:** the log is in-process and lost on restart, and the event objects themselves are plain Python objects. For durable evidence, ship events to write-once storage (for example S3 Object Lock in compliance mode).
+**Why:** audit trails are for incident reviews. A log that can be changed without trace is not evidence.
+
+**Limits:** the chain shows that a record changed; it does not stop the change. The log is in-process and lost on restart. For durable evidence, ship events to write-once storage (for example S3 Object Lock in compliance mode) and keep `head` checkpoints there.
 
 ---
 

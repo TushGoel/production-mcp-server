@@ -15,7 +15,7 @@ When AI agents gain tool access, the primary threats are:
 | **Prompt injection via tools** | Malicious data in a tool response tricks the agent | Tool results truncated to 500 chars before logging; output validation against injected content is not yet implemented |
 | **Path traversal** | Agent passes `../../etc/passwd` to a file-reading tool | Argument check blocks `..` in an argument named `path` |
 | **Destructive SQL** | Agent constructs a destructive query | Keyword denylist (`drop table`, `delete from`, `truncate`) in an argument named `query`. Not SQL-injection protection: use a read-only database role |
-| **Audit tampering** | A caller clears or edits the record of what it did | Append-only trail with no delete method; `get_events()` returns a copy. In-process only: ship events to write-once storage for durable evidence |
+| **Audit tampering** | A caller clears or edits the record of what it did | Append-only trail with no delete method; `get_events()` returns a copy; a SHA-256 hash chain makes an edited, removed or reordered event show up in `verify()`. Detects changes, does not prevent them; in-process only, so ship events and `head` checkpoints to write-once storage |
 | **Credential exposure** | Agent inadvertently logs secrets | Audit trail logs full tool arguments, untruncated — callers must never pass credentials as tool arguments |
 
 ## Design Principles Applied
@@ -39,8 +39,8 @@ Independent layers between an agent request and tool execution:
 
 Any single layer failing does not bypass the others.
 
-### Append-only Audit Trail
-Every tool call — permitted, denied or timed out — is recorded with: caller identity, arguments, result or error, timestamp, duration. The trail has no delete method and `get_events()` returns a copy. It is in-process and lost on restart; in production, emit events to your SIEM or write-once storage.
+### Append-only, Hash-chained Audit Trail
+Every tool call — permitted, denied or timed out — is recorded with: caller identity, arguments, result or error, timestamp, duration. The trail has no delete method and `get_events()` returns a copy. Each event carries the hash of the one before it, so `verify()` reports the first event that was edited, removed or reordered; events cut off the end are caught by comparing `head` with a copy stored elsewhere. It is in-process and lost on restart; in production, emit events and `head` checkpoints to your SIEM or write-once storage.
 
 ### Fail Closed
 When in doubt, deny. Unknown tool → KeyError. Missing permission or policy denial → PermissionDeniedError. Cedar evaluation error → denied. Invalid input → GuardrailViolationError. The agent never silently degrades to a lower-security path.

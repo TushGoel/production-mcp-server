@@ -66,6 +66,7 @@ def main():
     print("\n=== Audit trail ===")
     print(f"Total events: {len(audit)}")
     print(f"Denied requests: {audit.denied_count()}")
+    print(f"Hash chain intact: {audit.verify() is None}")
     for event in audit.get_events():
         status = "✓" if event.permitted else "✗"
         print(f"  {status} [{event.caller_id}] {event.tool_name} ({event.duration_ms:.1f}ms)")

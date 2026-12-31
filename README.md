@@ -223,6 +223,23 @@ print(audit.verify())  # None when the chain is intact, else the index of the fi
 checkpoint = audit.head  # store outside the process to detect events cut off the end
 ```
 
+## Cost per call
+
+`python benchmarks/bench_invoke.py` times each layer. One run, Python 3.12, 5,000 calls per row:
+
+| Layer | Median (µs) | p95 (µs) |
+|---|---:|---:|
+| Handler called directly (baseline) | 0.2 | 0.2 |
+| Audit record (SHA-256 chain) | 16 | 19 |
+| Token verify (HS256 JWT) | 38 | 43 |
+| Cedar decision | 46 | 51 |
+| `invoke`: permissions, argument checks, timeout thread, audit | 56 | 70 |
+| `invoke` + Cedar policy | 110 | 150 |
+| `invoke` + approve and consume an approval | 71 | 119 |
+| **Every layer: token, Cedar, approval, audit** | **201** | **287** |
+
+With every layer on, a call costs about 0.2 ms before the tool runs, small next to a tool that makes a network call. The timeout thread is the largest fixed cost inside `invoke`. Numbers vary by machine; compare rows with each other.
+
 ## Project Structure
 
 ```
@@ -251,7 +268,9 @@ production-mcp-server/
 │   └── test_approvals.py     # Approvals: exact call, single use, expiry, no self-approval
 ├── examples/
 │   └── basic_usage.py        # Standalone usage without the MCP server
-├── .github/workflows/        # CI (tests) and CodeQL
+├── benchmarks/
+│   └── bench_invoke.py       # Per-call cost of each layer
+├── .github/workflows/        # CI (tests, example, benchmark smoke run) and CodeQL
 ├── SECURITY.md               # Threat model and design principles
 ├── LICENSE
 └── pyproject.toml

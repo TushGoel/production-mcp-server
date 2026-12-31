@@ -34,3 +34,8 @@ jobs:
 
       - name: Run tests
         run: pytest tests/ -v
+
+      - name: Run example and benchmark smoke test
+        run: |
+          python examples/basic_usage.py
+          python benchmarks/bench_invoke.py 50

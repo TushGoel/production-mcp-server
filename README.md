@@ -3,11 +3,37 @@
 ![CI](https://github.com/TushGoel/production-mcp-server/actions/workflows/ci.yml/badge.svg)
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Tests](https://img.shields.io/badge/tests-95%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-106%20passing-brightgreen)
 
 An MCP (Model Context Protocol) server that puts permission checks, optional token verification and Cedar policies, a confirmation gate for high-risk tools, argument checks, timeouts and an audit log in front of every tool call.
 
 Most MCP examples show how to *connect* tools to agents. This repo shows the controls around each call: who the caller is, what it may touch, what needs confirmation, and what was recorded.
+
+## Quick start
+
+```bash
+pip install -e ".[dev]"
+python examples/basic_usage.py
+pytest tests/ -q
+```
+
+Output of the example (timings vary; the audit log line goes to stderr and is not shown):
+
+```
+=== Permitted invocations ===
+Deployment status: {'deployment_id': 'deploy-abc123', 'status': 'healthy', 'last_updated': '2026-08-26T12:00:00Z'}
+Metrics: {'metric': 'error_rate', 'window_minutes': 30, 'value': 42.0, 'unit': 'Count'}
+
+=== Denied invocation (missing permission) ===
+Blocked: Caller 'restricted-agent' lacks permissions {'metrics:read'} for tool 'metrics'
+
+=== Audit trail ===
+Total events: 3
+Denied requests: 1
+  ✓ [support-agent] deployment_status (0.8ms)
+  ✓ [support-agent] metrics (0.1ms)
+  ✗ [restricted-agent] metrics (0.0ms)
+```
 
 ---
 
@@ -15,8 +41,8 @@ Most MCP examples show how to *connect* tools to agents. This repo shows the con
 
 | | |
 |---|---|
-| **Problem** | AI agents need tool access to be useful — but unconstrained tool access causes production incidents. Teams either lock agents down (useless) or give full access (dangerous). |
-| **Solution** | A governed MCP gateway layer that sits between every agent and every tool: permission-checked, blast-radius controlled, and fully audited on every call. |
+| **Problem** | Agents need tool access to be useful, but without controls they call tools they shouldn't, nobody can reconstruct what they did, and permission errors get swallowed. |
+| **Solution** | A layer between every agent and every tool: verified identity, permission and policy checks, single-use approvals for high-risk calls, and an audit record of every call. |
 | **Impact** | Every call passes the same checks and is recorded, including denials and their reason. |
 
 ---
@@ -25,34 +51,22 @@ Most MCP examples show how to *connect* tools to agents. This repo shows the con
 
 ```mermaid
 graph TD
-    A[🤖 AI Agent<br/>Claude / Any LLM] -->|MCP Protocol| B
+    A[🤖 AI Agent] -->|MCP request| T{Token check<br/>src/authz · caller wires it in}
+    T -->|verified principal| R{Registered tool?}
+    R -->|yes| C{1 · Permission check}
+    C -->|ok| P{1b · Cedar policy<br/>optional · default deny}
+    P -->|allowed| E{2 · HIGH risk?<br/>approval for this exact call}
+    E -->|approved, or not HIGH| G{3 · Argument checks}
+    G -->|ok| I[✅ 4 · Handler runs with timeout]
+    I --> K[📋 Audit trail]
 
-    subgraph MCP_Gateway
-        B[Request Received] --> T{Token Check<br/>src/authz · caller wires it in}
-        T -->|Invalid or expired| T1[❌ 401<br/>WWW-Authenticate]
-        T -->|Unknown scope| T2[❌ 403<br/>insufficient_scope]
-        T -->|Verified principal| R{Tool Registry lookup<br/>name · permissions · risk_level}
-        R -->|Unknown tool| R1[❌ Denied<br/>Audit logged]
-        R -->|Registered| C{Layer 1<br/>Permission Check}
-        C -->|Missing permissions| D[❌ Denied<br/>Audit logged]
-        C -->|Permitted| P{Layer 1b · optional<br/>Cedar Policy<br/>default deny}
-        P -->|No permit, forbid, or<br/>no principal/resource| P1[❌ Denied<br/>reason logged]
-        P -->|Permitted| E{Layer 2<br/>Blast-Radius Guard}
-        E -->|HIGH risk, no confirmation| F[❌ Blocked<br/>Audit logged]
-        E -->|Confirmed or LOW/MED| G{Layer 3<br/>Argument Checks}
-        G -->|.. in path, or destructive-SQL keyword| H[❌ Blocked<br/>Audit logged]
-        G -->|Passed| I{Layer 4<br/>Handler runs with timeout}
-        I -->|Too slow| I1[❌ ToolTimeoutError<br/>Audit logged]
-    end
-
-    I -->|Result| K[📋 Audit Trail<br/>every call · permitted or denied]
-
-    subgraph Tools_Layer
-        I --> L0[📦 Deployment Status]
-        I --> L[📊 Read Metrics]
-        I --> M[🔍 Query Database]
-        I --> N[🚀 Trigger Rollback<br/>HIGH RISK — requires confirmed=True]
-    end
+    T -.->|invalid token · 401<br/>unknown scope · 403| T1[❌ WWW-Authenticate challenge]
+    R -.->|unknown tool| X[❌ Denied<br/>reason recorded in the audit trail]
+    C -.->|missing permission| X
+    P -.->|no permit · forbid · eval error| X
+    E -.->|missing · spent · expired ·<br/>different caller or arguments| X
+    G -.->|.. in path · destructive SQL keyword| X
+    I -.->|timeout| X
 ```
 
 `server.py` runs with a static example identity and no policy engine. Token verification and Cedar are library pieces in `src/authz`; see [Integrating Your Auth Layer](#integrating-your-auth-layer) to wire them in.
@@ -67,20 +81,10 @@ graph TD
 | **Tool Registry** | Stores name, description, required permissions, and risk level for every tool | Single source of truth — no tool runs without being registered |
 | **Permission Enforcement** | Checks caller permissions against tool requirements before execution | Agents can only call tools they are explicitly authorized for |
 | **Cedar Policy** (optional: `Guardrails(policy=engine)`) | Per-tenant, per-resource rules; default deny, schema-checked at startup, fails closed | A valid scope is not enough: the agent may only touch resources its policy allows |
-| **Blast-Radius Guard** | Requires `confirmed=True` for HIGH risk operations | Agents cannot accidentally trigger destructive operations |
+| **Blast-Radius Guard** | HIGH risk tools need a single-use approval for this exact call (with `Guardrails(approvals=store)`), or `confirmed=True` without a store | An agent cannot approve its own destructive call, and one approval cannot be reused for a different one |
 | **Argument Checks** | Blocks `..` in a `path` argument and the keywords `drop table`, `delete from`, `truncate` in a `query` argument | A denylist example, not SQL-injection protection; use a read-only database role for real enforcement |
 | **Execution Timeout** | Bounds how long a permitted handler can run | A hung tool cannot stall the agent loop |
 | **Audit Trail** | Append-only, in-process log of every invocation, permitted or denied | Every call can be traced, including why it was denied |
-
-## The Problem
-
-When AI agents gain tool access, three failure modes emerge immediately:
-
-1. **Unconstrained access** — agents call tools they shouldn't, causing unintended side effects
-2. **No audit trail** — when something goes wrong, you can't reconstruct what the agent did
-3. **Silent failures** — permission errors are swallowed, making debugging impossible
-
-This server addresses all three.
 
 ## Architecture
 
@@ -95,7 +99,7 @@ Agent (Claude / any LLM)
 │  └──────────┬───────────┘   │
 │             │               │
 │  ┌──────────▼───────────┐   │
-│  │    Guardrail Layer   │   │  ← permission check → Cedar policy → blast-radius guard → arg validation → timeout
+│  │    Guardrail Layer   │   │  ← permission check → Cedar policy → approval check → arg validation → timeout
 │  └──────────┬───────────┘   │
 │             │               │
 │  ┌──────────▼───────────┐   │
@@ -145,18 +149,35 @@ guardrails.invoke(
 #   {'deployments:write', 'deployments:rollback'} for tool 'trigger_rollback'
 ```
 
-### 3. Blast-Radius Controls
+### 3. Blast-Radius Controls and Approvals
 
-HIGH risk tools require an explicit confirmation flag — agents cannot accidentally trigger destructive operations:
+HIGH risk tools never run on the agent's word alone. With an `ApprovalStore`, a separate approver approves one specific call, and the approval is checked against that exact call:
 
 ```python
-# Without confirmation — blocked
-guardrails.invoke("trigger_rollback", {...}, confirmed=False)
-# → GuardrailViolationError: HIGH risk tool requires confirmed=True
+from src.authz import ApprovalStore
 
-# With confirmation — permitted
-guardrails.invoke("trigger_rollback", {...}, confirmed=True)
+approvals = ApprovalStore()                    # approvals expire after 10 minutes
+guardrails = Guardrails(registry=registry, audit=audit, approvals=approvals)
+
+# The approval channel (chat, ticket, review UI) calls approve() for one call
+aid = approvals.approve(approver="alice", caller="support-agent-v1",
+                        tool_name="trigger_rollback",
+                        arguments={"deployment_id": "d-A", "reason": "error spike"})
+
+guardrails.invoke("trigger_rollback", {"deployment_id": "d-A", "reason": "error spike"},
+                  caller_id="support-agent-v1", caller_permissions=perms, approval_id=aid)  # runs
+
+guardrails.invoke("trigger_rollback", {"deployment_id": "d-B", "reason": "error spike"},
+                  caller_id="support-agent-v1", caller_permissions=perms, approval_id=aid)
+# → GuardrailViolationError: ... unknown or already used approval
 ```
+
+- **Bound to the call:** the approval stores a SHA-256 fingerprint of the tool name and arguments (key order does not matter). Approving deployment A does not approve deployment B.
+- **Single use:** the approval is spent on its first check, even if that check fails.
+- **No self-approval:** the approver must differ from the caller.
+- **Audited:** the record of the call includes `approval_id` and `approved_by`.
+
+Without an `ApprovalStore`, the older `confirmed=True` flag is used. It blocks accidents, but any caller can set it.
 
 ### 4. Argument Checks
 
@@ -189,7 +210,9 @@ print(events[0].to_json())
 #   "result": "{'status': 'healthy', ...}",
 #   "permitted": true,
 #   "timestamp": "2026-08-26T14:30:00+00:00",
-#   "duration_ms": 12.4
+#   "duration_ms": 12.4,
+#   "approval_id": null,
+#   "approved_by": null
 # }
 
 print(f"Denied requests: {audit.denied_count()}")
@@ -202,11 +225,12 @@ production-mcp-server/
 ├── src/
 │   ├── server.py          # MCP server entry point — tool registration + FastMCP wiring
 │   ├── registry.py        # Tool registry — metadata, permissions, risk classification
-│   ├── guardrails.py      # Guardrail layer — 4-layer enforcement on every invocation
+│   ├── guardrails.py      # Guardrail layer — layered checks on every invocation
 │   ├── audit.py           # Structured audit trail — append-only event log
 │   ├── authz/
 │   │   ├── tokens.py      # Token verification (JWKS / HS256), scope hierarchy, WWW-Authenticate
-│   │   └── policy.py      # Cedar policy engine — default deny, fail closed
+│   │   ├── policy.py      # Cedar policy engine — default deny, fail closed
+│   │   └── approvals.py   # Single-use approvals bound to the exact call
 │   └── tools/
 │       └── example_tools.py  # Example handlers — swap with your real data sources
 ├── policies/
@@ -218,7 +242,8 @@ production-mcp-server/
 │   ├── test_tokens.py        # Token claims, expiry, audience, issuer
 │   ├── test_jwks.py          # JWKS keys, rotation, algorithm pinning, scope hierarchy
 │   ├── test_policy.py        # Cedar decisions and the policy layer
-│   └── test_audit.py         # Audit copies and timeout records
+│   ├── test_audit.py         # Audit copies and timeout records
+│   └── test_approvals.py     # Approvals: exact call, single use, expiry, no self-approval
 ├── examples/
 │   └── basic_usage.py        # Standalone usage without the MCP server
 ├── .github/workflows/        # CI (tests) and CodeQL
@@ -355,15 +380,15 @@ Behaviour:
 
 ### 1. Why these layers — and why in this order
 
-The guardrail layers run in this sequence: **permission check → Cedar policy (if configured) → blast-radius guard → argument checks → execution timeout**. The rule behind the order: decide whether the caller is allowed before touching its untrusted input.
+The guardrail layers run in this sequence: **permission check → Cedar policy (if configured) → approval check for HIGH risk tools → argument checks → execution timeout**. The rule behind the order: decide whether the caller is allowed before touching its untrusted input.
 
 **Permission check first:** a set difference between the tool's required permissions and the caller's. If anything is missing, reject before looking at the arguments.
 
 **Cedar policy next (if configured):** decides whether this principal may call this tool on this resource, per tenant. Default deny; any evaluation error denies.
 
-**Blast-radius guard second:** If the operation is HIGH risk and unconfirmed, reject before any argument parsing. `ToolDefinition.__post_init__` forces `requires_confirmation=True` whenever `risk_level` is HIGH, so this isn't a flag a caller can forget to set — it's enforced at construction time.
+**Blast-radius guard third:** if the operation is HIGH risk and has no valid approval for this exact call, reject before any argument parsing. `ToolDefinition.__post_init__` forces `requires_confirmation=True` whenever `risk_level` is HIGH, so this isn't a flag a caller can forget to set — it's enforced at construction time.
 
-**Argument checks third:** they only run on requests that have already passed the authorization checks. Running them first would process potentially adversarial input before deciding whether the caller is even permitted.
+**Argument checks fourth:** they only run on requests that have already passed the authorization checks. Running them first would process potentially adversarial input before deciding whether the caller is even permitted.
 
 **Execution timeout last:** Once a call is authorized and validated, it still needs a bound on how long it can run — a hung handler shouldn't hang the caller indefinitely. This layer wraps the actual handler invocation; the timeout thread is not killed on expiry (Python has no safe way to do that), so a handler that ignores the timeout keeps running in the background — the caller gets its error back, the process doesn't leak indefinitely for tools that respect cancellation.
 
@@ -441,9 +466,9 @@ The guardrail, audit, and registry layers here are application-level logic on to
 
 ### 6. Human-in-the-loop is a design constraint, not a feature flag
 
-The most important principle in this system: **the agent never takes an irreversible action without an explicit confirmation gate.** This is not implemented as a prompt instruction ("please ask before deleting"). It's enforced in the server's guardrail layer — the MCP gateway will not execute a HIGH-risk, irreversible operation without `confirmed=True`. This reference implementation gates on that flag; wiring `confirmed` to an actual human-approval step (a separate identity/session check, not just a caller-supplied boolean) is the integration work a production deployment still needs to do.
+The most important principle in this system: **the agent never takes an irreversible action without an explicit confirmation gate.** This is not implemented as a prompt instruction ("please ask before deleting"). It's enforced in the server's guardrail layer — the MCP gateway will not execute a HIGH-risk, irreversible operation without `confirmed=True`. With an `ApprovalStore`, the gate is a single-use approval for that exact call, issued by someone other than the caller. Connecting `approve()` to the channel your approvers use (chat, ticket, review UI) is the integration work left to a deployment.
 
-Why this matters: LLMs can be confidently wrong. A well-designed agentic system doesn't trust the model's judgment on irreversible actions — it requires an explicit confirmation gate before proceeding. The blast-radius guard is the infrastructure enforcement of this principle; whether that gate is actually backed by a human, and not just another automated caller passing `confirmed=True`, is the integration work noted above.
+Why this matters: LLMs can be confidently wrong. A well-designed agentic system doesn't trust the model's judgment on irreversible actions — it requires an explicit confirmation gate before proceeding. The blast-radius guard enforces this principle in code; who sits behind `approve()` is the deployment's choice.
 
 **What "irreversible" means in practice:**
 - Production rollbacks affecting more than N deployments
@@ -469,5 +494,9 @@ This repo is one piece of a set of AI agent infrastructure repos:
 
 | Repo | What It Is |
 |------|-----------|
-| **[production-mcp-server](https://github.com/TushGoel/production-mcp-server)** | ← You are here: the MCP governance layer |
-| **[agent-eval-framework](https://github.com/TushGoel/agent-eval-framework)** | How agent quality is measured and regressions caught before they ship |
+| **[production-mcp-server](https://github.com/TushGoel/production-mcp-server)** | ← You are here: identity, policy, approvals and audit around MCP tool calls |
+| **[agent-eval-framework](https://github.com/TushGoel/agent-eval-framework)** | Agent evaluation: accuracy, baseline regression checks, CI gate |
+| **[agent-observability](https://github.com/TushGoel/agent-observability)** | Per-run record of model calls, tool calls, eval results and estimated cost |
+| **[llm-orchestration](https://github.com/TushGoel/llm-orchestration)** | LLM gateway: failover routing, similarity cache, RAG injection |
+| **[rag-patterns](https://github.com/TushGoel/rag-patterns)** | Retrieval patterns: chunking, hybrid search, role-filtered retrieval |
+| **[iam-policy-scanner](https://github.com/TushGoel/iam-policy-scanner)** | Go scanner that flags over-permissive IAM policies, with SARIF output |

@@ -19,6 +19,8 @@ class AuditEvent:
     permitted: bool = True
     timestamp: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     duration_ms: Optional[float] = None
+    approval_id: Optional[str] = None
+    approved_by: Optional[str] = None
 
     def to_dict(self) -> dict:
         return asdict(self)

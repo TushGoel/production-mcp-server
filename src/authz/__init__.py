@@ -1,5 +1,6 @@
-"""Authorization layer: verified tokens and Cedar policy decisions."""
+"""Authorization layer: verified tokens, Cedar policy decisions, single-use approvals."""
 
+from .approvals import ApprovalError, ApprovalStore, call_fingerprint
 from .policy import PolicyDecision, PolicyEngine, Resource
 from .tokens import (
     MAX_TTL_SECONDS,
@@ -14,6 +15,8 @@ from .tokens import (
 
 __all__ = [
     "MAX_TTL_SECONDS",
+    "ApprovalError",
+    "ApprovalStore",
     "JwksKeySource",
     "PolicyDecision",
     "PolicyEngine",
@@ -22,6 +25,7 @@ __all__ = [
     "TokenError",
     "TokenIssuer",
     "TokenVerifier",
+    "call_fingerprint",
     "https_jwks_fetcher",
     "www_authenticate",
 ]

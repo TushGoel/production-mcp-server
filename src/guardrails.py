@@ -8,6 +8,7 @@ import time
 from typing import Any, Optional
 from .registry import ToolRegistry, RiskLevel
 from .audit import AuditTrail, AuditEvent
+from .authz.approvals import ApprovalError, ApprovalStore
 from .authz.policy import PolicyEngine, Resource
 from .authz.tokens import Principal
 
@@ -31,7 +32,9 @@ class Guardrails:
     1. Permission check — caller must hold all permissions the tool requires.
        With a PolicyEngine, a Cedar policy must also allow this principal to
        call this tool on this resource (default deny).
-    2. Blast-radius guard — HIGH risk tools require explicit confirmation flag.
+    2. Blast-radius guard — HIGH risk tools require confirmation. With an
+       ApprovalStore, that means a single-use approval for this exact call,
+       issued by someone other than the caller; without one, confirmed=True.
     3. Argument validation — tool-specific pre-conditions (e.g. no path traversal).
     4. Execution timeout — tool handler must complete within timeout_seconds.
 
@@ -48,11 +51,13 @@ class Guardrails:
         audit: AuditTrail,
         default_timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         policy: Optional[PolicyEngine] = None,
+        approvals: Optional[ApprovalStore] = None,
     ) -> None:
         self._registry = registry
         self._audit = audit
         self._default_timeout = default_timeout_seconds
         self._policy = policy
+        self._approvals = approvals
 
     def invoke(
         self,
@@ -64,6 +69,7 @@ class Guardrails:
         timeout_seconds: Optional[float] = None,
         principal: Optional[Principal] = None,
         resource: Optional[Resource] = None,
+        approval_id: Optional[str] = None,
     ) -> Any:
         start = time.monotonic()
         event = AuditEvent(
@@ -106,7 +112,20 @@ class Guardrails:
             # (ToolDefinition.__post_init__ forces requires_confirmation=True
             # whenever risk_level is HIGH, so this is an invariant, not a
             # convention a caller could forget to set)
-            if tool.requires_confirmation and not confirmed:
+            if tool.requires_confirmation and self._approvals is not None:
+                try:
+                    approval = self._approvals.consume(
+                        approval_id, caller_id, tool_name, arguments
+                    )
+                except ApprovalError as exc:
+                    event.permitted = False
+                    event.error = f"Approval rejected: {exc}"
+                    raise GuardrailViolationError(
+                        f"Tool '{tool_name}' needs an approval for this exact call: {exc}"
+                    ) from exc
+                event.approval_id = approval.approval_id
+                event.approved_by = approval.approver
+            elif tool.requires_confirmation and not confirmed:
                 event.permitted = False
                 event.error = "HIGH risk tool requires confirmed=True"
                 raise GuardrailViolationError(

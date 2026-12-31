@@ -3,7 +3,7 @@
 ![CI](https://github.com/TushGoel/production-mcp-server/actions/workflows/ci.yml/badge.svg)
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Tests](https://img.shields.io/badge/tests-106%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-120%20passing-brightgreen)
 
 An MCP (Model Context Protocol) server that puts permission checks, optional token verification and Cedar policies, a confirmation gate for high-risk tools, argument checks, timeouts and a hash-chained audit log in front of every tool call.
 
@@ -59,10 +59,10 @@ graph TD
     P -->|allowed| E{2 · HIGH risk?<br/>approval for this exact call}
     E -->|approved, or not HIGH| G{3 · Argument checks}
     G -->|ok| I[✅ 4 · Handler runs with timeout]
-    I --> K[📋 Audit trail]
+    I --> K[📋 Audit trail<br/>hash-chained · verify]
 
     T -.->|invalid token · 401<br/>unknown scope · 403| T1[❌ WWW-Authenticate challenge]
-    R -.->|unknown tool| X[❌ Denied<br/>reason recorded in the audit trail]
+    R -.->|unknown tool| X[❌ Denied<br/>reason sent to the agent<br/>and recorded in the audit trail]
     C -.->|missing permission| X
     P -.->|no permit · forbid · eval error| X
     E -.->|missing · spent · expired ·<br/>different caller or arguments| X
@@ -112,7 +112,7 @@ Agent (Claude / any LLM)
 │  └──────────────────────┘   │
 │             │               │
 │  ┌──────────▼───────────┐   │
-│  │     Audit Trail      │   │  ← every invocation logged, permitted or denied
+│  │     Audit Trail      │   │  ← every invocation logged and hash-chained, permitted or denied
 │  └──────────────────────┘   │
 └─────────────────────────────┘
 ```
@@ -272,6 +272,7 @@ production-mcp-server/
 │   └── bench_invoke.py       # Per-call cost of each layer
 ├── .github/workflows/        # CI (tests, example, benchmark smoke run) and CodeQL
 ├── SECURITY.md               # Threat model and design principles
+├── CHANGELOG.md              # Release notes
 ├── LICENSE
 └── pyproject.toml
 ```
@@ -518,13 +519,16 @@ MIT
 
 ## Part of the Agentic Infrastructure Stack
 
-This repo is one piece of a set of AI agent infrastructure repos:
-
-| Repo | What It Is |
+| Repo | What it is |
 |------|-----------|
-| **[production-mcp-server](https://github.com/TushGoel/production-mcp-server)** | ← You are here: identity, policy, approvals and audit around MCP tool calls |
-| **[agent-eval-framework](https://github.com/TushGoel/agent-eval-framework)** | Agent evaluation: accuracy, baseline regression checks, CI gate |
-| **[agent-observability](https://github.com/TushGoel/agent-observability)** | Per-run record of model calls, tool calls, eval results and estimated cost |
-| **[llm-orchestration](https://github.com/TushGoel/llm-orchestration)** | LLM gateway: failover routing, similarity cache, RAG injection |
-| **[rag-patterns](https://github.com/TushGoel/rag-patterns)** | Retrieval patterns: chunking, hybrid search, role-filtered retrieval |
-| **[iam-policy-scanner](https://github.com/TushGoel/iam-policy-scanner)** | Go scanner that flags over-permissive IAM policies, with SARIF output |
+| **[production-mcp-server](https://github.com/TushGoel/production-mcp-server)** | ← You are here: Identity, Cedar policy, single-use approvals and a hash-chained audit log around MCP tool calls (Python) |
+| **[agent-eval-framework](https://github.com/TushGoel/agent-eval-framework)** | Agent evaluation: accuracy, baseline regression checks, CI gate (Python) |
+| **[agent-observability](https://github.com/TushGoel/agent-observability)** | Per-run record of model calls, tool calls, eval scores and estimated cost (Python) |
+| **[agent-sop-framework](https://github.com/TushGoel/agent-sop-framework)** | Define and run Standard Operating Procedures for AI agents (Python) |
+| **[llm-orchestration](https://github.com/TushGoel/llm-orchestration)** | LLM gateway: failover and round-robin routing, similarity cache, RAG injection (Python) |
+| **[rag-patterns](https://github.com/TushGoel/rag-patterns)** | Retrieval: multimodal ingestion, chunking, hybrid search, role-filtered retrieval, evaluation (Python) |
+| **[iam-policy-scanner](https://github.com/TushGoel/iam-policy-scanner)** | Scanner that flags over-permissive IAM policies, with SARIF output (Go) |
+| **[platform-observability](https://github.com/TushGoel/platform-observability)** | SLO and error-budget tracking, burn-rate alerts, tracing and metrics (Python) |
+| **[kafka-patterns](https://github.com/TushGoel/kafka-patterns)** | Kafka producer and consumer patterns and LLM inference telemetry, with simulated clients (Python, Go) |
+| **[terraform-patterns](https://github.com/TushGoel/terraform-patterns)** | Terraform modules, remote state with locking, CI/CD gates with production approval |
+| **[workflow-orchestration-patterns](https://github.com/TushGoel/workflow-orchestration-patterns)** | CDK stack (Step Functions, SQS, Lambda, DynamoDB) and Python resilience primitives (TypeScript, Python) |
